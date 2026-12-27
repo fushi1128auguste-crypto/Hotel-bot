@@ -1097,6 +1097,29 @@ function serveFile(res, filePath) {
 }
 const PUBLIC = path.join(__dirname, "public");
 
+// ── Chat limits (protects the OpenAI bill) ────────────────────────────────
+const CHAT_WINDOW_MS = 10 * 60 * 1000;
+const CHAT_PER_IP = 20;
+const CHAT_TOTAL = 300;
+let chatHits = new Map();
+let chatTotal = 0;
+setInterval(() => { chatHits = new Map(); chatTotal = 0; }, CHAT_WINDOW_MS).unref();
+function chatAllowed(req) {
+  const ip = String(req.headers["x-forwarded-for"] || req.socket.remoteAddress).split(",")[0].trim();
+  const n = (chatHits.get(ip) || 0) + 1;
+  if (n > CHAT_PER_IP || chatTotal >= CHAT_TOTAL) return false;
+  chatHits.set(ip, n);
+  chatTotal++;
+  return true;
+}
+function cleanMessages(list) {
+  if (!Array.isArray(list)) throw new Error("bad messages");
+  return list
+    .filter(m => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string")
+    .slice(-12)
+    .map(m => ({ role: m.role, content: m.content.slice(0, 1000) }));
+}
+
 const server = http.createServer((req, res) => {
   const url = req.url.split("?")[0]; // strip query strings
 
@@ -1119,7 +1142,7 @@ const server = http.createServer((req, res) => {
   }
 
   // ── Static assets (CSS, JS, images) ────────────────────────────────────
-  if (req.method === "GET" && (url === "/style.css" || url === "/main.js" || url === "/logo.png" || url.startsWith("/NiteBot_"))) {
+  if (req.method === "GET" && (url === "/style.css" || url === "/main.js" || url === "/logo.png" || /^\/NiteBot_[A-Za-z0-9_-]+\.(png|jpg|svg)$/.test(url))) {
     serveFile(res, path.join(PUBLIC, url));
     return;
   }
@@ -1132,11 +1155,19 @@ const server = http.createServer((req, res) => {
   }
 
   if (req.method === "POST" && req.url === "/chat") {
+    if (!chatAllowed(req)) {
+      res.writeHead(429, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ reply: "Too many messages right now. Please try again in a few minutes." }));
+      return;
+    }
     let body = "";
-    req.on("data", chunk => body += chunk);
+    req.on("data", chunk => {
+      body += chunk;
+      if (body.length > 100000) req.destroy();
+    });
     req.on("end", () => {
       try {
-        const { messages } = JSON.parse(body);
+        const messages = cleanMessages(JSON.parse(body).messages);
         callOpenAI(messages, (err, reply) => {
           if (err) {
             res.writeHead(500, { "Content-Type": "application/json" });
